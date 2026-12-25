@@ -18,9 +18,10 @@ import java.util.Objects;
  * Chunked AES-256-GCM encryption and decryption service with O(1) memory footprint.
  *
  * <p>Each 64 KB plaintext chunk is authenticated independently with a 128-bit GCM tag using a
- * deterministic per-chunk IV ({@code baseIv XOR chunkIndex}) and 9-byte AAD
- * ({@code chunkIndex || isLastChunk}). This prevents reordering/truncation while keeping heap
- * usage flat for 500 MB+ files.</p>
+ * deterministic per-chunk IV ({@code baseIv XOR chunkIndex}) and AAD
+ * ({@code chunkIndex || isLastChunk || context}). This prevents reordering/truncation while keeping
+ * heap usage flat for 500 MB+ files. The caller-supplied context (the file's metadata) is not
+ * encrypted, but decryption fails if it differs from what the sender used.</p>
  */
 public final class AESCipherService {
 
@@ -54,11 +55,13 @@ public final class AESCipherService {
             SecretKey key,
             byte[] baseIv,
             long plaintextLength,
+            byte[] context,
             ProgressCallback callback) throws IOException, GeneralSecurityException {
 
         Objects.requireNonNull(in, "InputStream must not be null");
         Objects.requireNonNull(out, "OutputStream must not be null");
         Objects.requireNonNull(key, "SecretKey must not be null");
+        Objects.requireNonNull(context, "context must not be null");
         validateIv(baseIv);
         if (plaintextLength < 0) {
             throw new IllegalArgumentException("plaintextLength must not be negative");
@@ -70,7 +73,7 @@ public final class AESCipherService {
         long chunkIndex = 0L;
 
         if (plaintextLength == 0) {
-            byte[] encrypted = encryptChunk(plainBuffer, 0, 0, key, baseIv, 0L, true);
+            byte[] encrypted = encryptChunk(plainBuffer, 0, 0, key, baseIv, 0L, true, context);
             out.write(encrypted);
             out.flush();
             if (callback != null) {
@@ -88,7 +91,7 @@ public final class AESCipherService {
             }
 
             boolean isLast = (remainingPlain - read) == 0L;
-            byte[] encryptedChunk = encryptChunk(plainBuffer, 0, read, key, baseIv, chunkIndex, isLast);
+            byte[] encryptedChunk = encryptChunk(plainBuffer, 0, read, key, baseIv, chunkIndex, isLast, context);
             out.write(encryptedChunk);
 
             totalEncryptedWritten += encryptedChunk.length;
@@ -117,11 +120,13 @@ public final class AESCipherService {
             byte[] baseIv,
             long expectedPlaintextLength,
             long encryptedPayloadLength,
+            byte[] context,
             ProgressCallback callback) throws IOException, GeneralSecurityException {
 
         Objects.requireNonNull(in, "InputStream must not be null");
         Objects.requireNonNull(out, "OutputStream must not be null");
         Objects.requireNonNull(key, "SecretKey must not be null");
+        Objects.requireNonNull(context, "context must not be null");
         validateIv(baseIv);
 
         long expectedEncrypted = calculateEncryptedPayloadLength(expectedPlaintextLength);
@@ -140,7 +145,7 @@ public final class AESCipherService {
             if (read != AppConfig.GCM_TAG_BYTES) {
                 throw new EOFException("Truncated encrypted payload for empty file");
             }
-            byte[] plain = decryptChunk(cipherBuffer, 0, read, key, baseIv, 0L, true);
+            byte[] plain = decryptChunk(cipherBuffer, 0, read, key, baseIv, 0L, true, context);
             out.write(plain);
             out.flush();
             if (callback != null) {
@@ -158,7 +163,7 @@ public final class AESCipherService {
             }
 
             boolean isLast = (remainingPlain - expectedPlainChunk) == 0L;
-            byte[] plainChunk = decryptChunk(cipherBuffer, 0, read, key, baseIv, chunkIndex, isLast);
+            byte[] plainChunk = decryptChunk(cipherBuffer, 0, read, key, baseIv, chunkIndex, isLast, context);
             out.write(plainChunk);
 
             totalPlainWritten += plainChunk.length;
@@ -181,12 +186,13 @@ public final class AESCipherService {
             SecretKey key,
             byte[] baseIv,
             long chunkIndex,
-            boolean isLast) throws GeneralSecurityException {
+            boolean isLast,
+            byte[] context) throws GeneralSecurityException {
 
         Cipher cipher = Cipher.getInstance(AppConfig.CIPHER_TRANSFORMATION);
         byte[] chunkIv = deriveChunkIv(baseIv, chunkIndex);
         cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(AppConfig.GCM_TAG_BITS, chunkIv));
-        cipher.updateAAD(buildChunkAad(chunkIndex, isLast));
+        cipher.updateAAD(buildChunkAad(chunkIndex, isLast, context));
         return cipher.doFinal(plain, offset, length);
     }
 
@@ -197,12 +203,13 @@ public final class AESCipherService {
             SecretKey key,
             byte[] baseIv,
             long chunkIndex,
-            boolean isLast) throws GeneralSecurityException {
+            boolean isLast,
+            byte[] context) throws GeneralSecurityException {
 
         Cipher cipher = Cipher.getInstance(AppConfig.CIPHER_TRANSFORMATION);
         byte[] chunkIv = deriveChunkIv(baseIv, chunkIndex);
         cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(AppConfig.GCM_TAG_BITS, chunkIv));
-        cipher.updateAAD(buildChunkAad(chunkIndex, isLast));
+        cipher.updateAAD(buildChunkAad(chunkIndex, isLast, context));
         return cipher.doFinal(cipherBytes, offset, length);
     }
 
@@ -216,10 +223,11 @@ public final class AESCipherService {
         return iv;
     }
 
-    private static byte[] buildChunkAad(long chunkIndex, boolean isLast) {
-        return ByteBuffer.allocate(9)
+    private static byte[] buildChunkAad(long chunkIndex, boolean isLast, byte[] context) {
+        return ByteBuffer.allocate(9 + context.length)
                 .putLong(chunkIndex)
                 .put((byte) (isLast ? 1 : 0))
+                .put(context)
                 .array();
     }
 

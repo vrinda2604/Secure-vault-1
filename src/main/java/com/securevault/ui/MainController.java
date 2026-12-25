@@ -54,13 +54,17 @@ public final class MainController {
         frame.setLayout(new BorderLayout(10, 10));
 
         frame.add(buildHeaderBanner(), BorderLayout.NORTH);
-        frame.add(buildTabs(), BorderLayout.CENTER);
-        frame.add(buildLogPanel(), BorderLayout.SOUTH);
+        // The log absorbs any shortage of height, so transfer status is never squeezed out of view
+        JPanel content = new JPanel(new BorderLayout(10, 10));
+        content.add(buildTabs(), BorderLayout.NORTH);
+        content.add(buildLogPanel(), BorderLayout.CENTER);
+        frame.add(content, BorderLayout.CENTER);
 
         LoggerUtil.addListener(logListener);
         frame.addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent e) {
+                sendPanel.cancelTransfer();
                 receivePanel.stopServer();
                 LoggerUtil.removeListener(logListener);
             }

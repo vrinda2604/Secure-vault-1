@@ -20,7 +20,9 @@ import java.util.Objects;
  * 5. Byte[12]: AES-GCM IV
  * 6. UTF String: Original SHA-256 Hex Digest
  * 7. Long: Encrypted Payload Length
- * 8. Byte Stream: Encrypted File Chunks (64 KB buffer)</p>
+ * 8. Byte Stream: Encrypted File Chunks (64 KB buffer)
+ * The receiver then replies with a 1-byte result and a UTF message. It may do so before the stream
+ * ends, to reject the transfer.</p>
  */
 public final class TransferProtocol {
 
@@ -77,7 +79,6 @@ public final class TransferProtocol {
         Objects.requireNonNull(in, "DataInputStream must not be null");
 
         String rawFileName = in.readUTF();
-        String safeFileName = FileUtils.sanitizeFileName(rawFileName);
         long fileSize = in.readLong();
         if (fileSize < 0) {
             throw new IOException("Invalid negative fileSize received: " + fileSize);
@@ -93,6 +94,7 @@ public final class TransferProtocol {
         long encryptedPayloadLength = in.readLong();
 
         try {
+            String safeFileName = FileUtils.sanitizeFileName(rawFileName);
             return new FileMetadata(safeFileName, fileSize, salt, iv, sha256Hash, encryptedPayloadLength);
         } catch (IllegalArgumentException ex) {
             throw new IOException("Malformed file metadata received: " + ex.getMessage(), ex);

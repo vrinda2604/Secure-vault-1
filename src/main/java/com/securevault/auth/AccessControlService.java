@@ -5,22 +5,37 @@ import com.securevault.util.LoggerUtil;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 /**
  * Validates peer session PIN / access tokens in constant time before file metadata or payload
- * is accepted by the server.
+ * is accepted by the server. A peer that keeps guessing is locked out for a short period.
  */
 public final class AccessControlService {
 
     private final AtomicReference<String> expectedPin = new AtomicReference<>("");
     private final AtomicInteger failedAttempts = new AtomicInteger(0);
 
+    private final Map<String, PeerFailures> failuresByPeer = new ConcurrentHashMap<>();
+    private final LongSupplier clock;
+
+    private record PeerFailures(int count, long lastFailureMs) {
+    }
+
     public AccessControlService() {
+        this(System::currentTimeMillis);
+    }
+
+    AccessControlService(LongSupplier clock) {
+        this.clock = clock;
     }
 
     public AccessControlService(String initialPin) {
+        this();
         setExpectedPin(initialPin);
     }
 
@@ -34,6 +49,21 @@ public final class AccessControlService {
         }
         expectedPin.set(normalized);
         failedAttempts.set(0);
+        failuresByPeer.clear();
+    }
+
+    /**
+     * Whether this peer has used up its PIN attempts and must wait before trying again.
+     */
+    public boolean isLockedOut(String peerAddress) {
+        PeerFailures failures = failuresByPeer.get(peerAddress);
+        return failures != null
+                && failures.count() >= AppConfig.MAX_PIN_ATTEMPTS
+                && !isExpired(failures);
+    }
+
+    private boolean isExpired(PeerFailures failures) {
+        return clock.getAsLong() - failures.lastFailureMs() >= AppConfig.PIN_LOCKOUT_MS;
     }
 
     public String getExpectedPin() {
@@ -50,12 +80,19 @@ public final class AccessControlService {
 
     /**
      * Validates an incoming peer's session PIN using constant-time byte comparison.
+     *
+     * @param peerAddress the peer's IP address without its port, which changes on every connection
      */
     public boolean authenticate(String providedPin, String peerAddress) {
         String configured = expectedPin.get();
         if (configured.isEmpty()) {
             LoggerUtil.info("Access granted to peer " + peerAddress + " (no session PIN configured)");
             return true;
+        }
+
+        if (isLockedOut(peerAddress)) {
+            LoggerUtil.securityAlert("Rejected " + peerAddress + " (locked out after repeated invalid PINs)");
+            return false;
         }
 
         String candidate = (providedPin == null) ? "" : providedPin.trim();
@@ -65,11 +102,15 @@ public final class AccessControlService {
         boolean matched = MessageDigest.isEqual(expectedBytes, candidateBytes);
         if (matched) {
             failedAttempts.set(0);
+            failuresByPeer.remove(peerAddress);
             LoggerUtil.info("Access granted to peer " + peerAddress + " (session PIN verified)");
             return true;
         }
 
         int failures = failedAttempts.incrementAndGet();
+        failuresByPeer.values().removeIf(this::isExpired);
+        failuresByPeer.merge(peerAddress, new PeerFailures(1, clock.getAsLong()),
+                (old, latest) -> new PeerFailures(old.count() + 1, latest.lastFailureMs()));
         LoggerUtil.securityAlert("Unauthorized transfer attempt rejected from " + peerAddress
                 + " (invalid session PIN; consecutive failures=" + failures + ")");
         return false;

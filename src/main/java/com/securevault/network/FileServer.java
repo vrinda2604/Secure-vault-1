@@ -18,8 +18,11 @@ import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -37,6 +40,7 @@ public final class FileServer implements Closeable {
     private ServerSocket serverSocket;
     private ExecutorService workerPool;
     private Thread acceptThread;
+    private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
 
     public FileServer(
             AccessControlService accessControlService,
@@ -79,18 +83,14 @@ public final class FileServer implements Closeable {
                     clientSocket.close();
                     break;
                 }
-                workerPool.submit(new ClientHandler(
-                        clientSocket,
-                        accessControlService,
-                        downloadDir,
-                        passphraseProvider,
-                        listener
-                ));
+                dispatch(clientSocket);
             } catch (SocketException ex) {
                 if (running.get()) {
                     LoggerUtil.warn("ServerSocket accept error: " + ex.getMessage());
                 }
-                break;
+                if (serverSocket.isClosed()) {
+                    break;
+                }
             } catch (IOException ex) {
                 if (running.get()) {
                     LoggerUtil.error("Error accepting incoming connection", ex);
@@ -99,6 +99,42 @@ public final class FileServer implements Closeable {
         }
     }
 
+    private void dispatch(Socket clientSocket) throws IOException {
+        ClientHandler handler = new ClientHandler(
+                clientSocket, accessControlService, downloadDir, passphraseProvider, listener);
+        activeSockets.add(clientSocket);
+        try {
+            workerPool.execute(() -> {
+                try {
+                    handler.run();
+                } finally {
+                    activeSockets.remove(clientSocket);
+                }
+            });
+        } catch (RejectedExecutionException stopping) {
+            activeSockets.remove(clientSocket);
+            clientSocket.close();
+        }
+        if (!running.get()) {
+            closeActiveSockets(); // stop() may have run before this socket was registered
+        }
+    }
+
+    /** Blocking socket reads ignore thread interruption, so closing is what ends a transfer. */
+    private void closeActiveSockets() {
+        for (Socket socket : activeSockets) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // Ignore during shutdown
+            }
+        }
+        activeSockets.clear();
+    }
+
+    /**
+     * Stops listening and aborts any transfer in progress.
+     */
     public synchronized void stop() {
         if (!running.compareAndSet(true, false)) {
             return;
@@ -113,6 +149,7 @@ public final class FileServer implements Closeable {
         if (workerPool != null) {
             workerPool.shutdownNow();
         }
+        closeActiveSockets();
         LoggerUtil.info("FileServer stopped.");
     }
 

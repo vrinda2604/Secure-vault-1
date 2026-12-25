@@ -1,6 +1,7 @@
 package com.securevault.network;
 
 import com.securevault.auth.AccessControlService;
+import com.securevault.config.AppConfig;
 import com.securevault.crypto.HashService;
 import com.securevault.model.FileMetadata;
 import com.securevault.model.TransferProgress;
@@ -8,15 +9,20 @@ import com.securevault.model.TransferStatus;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -27,7 +33,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * End-to-end TCP integration tests covering test matrix TC-01 through TC-06.
  */
-class TransferIntegrationTest {
+class FileTransferTest {
 
     @TempDir
     Path tempDir;
@@ -304,6 +310,144 @@ class TransferIntegrationTest {
                     assertEquals(0, files.count());
                 }
             }
+        }
+    }
+
+    @Test
+    void tc05Large500MbFileTransfersEndToEnd() throws Exception {
+        long size = 500L * 1024 * 1024;
+        Path senderFile = tempDir.resolve("video.bin");
+        try (RandomAccessFile file = new RandomAccessFile(senderFile.toFile(), "rw")) {
+            file.setLength(size);
+            file.seek(size / 2);
+            file.write(42);
+        }
+        Path downloadDir = tempDir.resolve("received");
+        try (FileServer server = startServer(downloadDir, (meta, peer) -> KEY.toCharArray(), null)) {
+            FileMetadata sent = send(senderFile, server, KEY);
+            Path received = downloadDir.resolve("video.bin");
+            assertEquals(size, Files.size(received));
+            assertEquals(sent.getSha256Hash(), new HashService().computeSha256(received));
+        }
+    }
+
+    @Test
+    void senderIsToldTheReasonWhenALargeTransferIsRejected() throws Exception {
+        Path senderFile = largeFile();
+        Path downloadDir = tempDir.resolve("received");
+        try (FileServer server = startServer(downloadDir, (meta, peer) -> "wrong".toCharArray(), null)) {
+            IOException wrongKey = assertThrows(IOException.class, () -> send(senderFile, server, KEY));
+            assertTrue(wrongKey.getMessage().contains("wrong passphrase"), wrongKey.toString());
+        }
+        try (FileServer server = startServer(downloadDir, (meta, peer) -> null, null)) {
+            IOException declined = assertThrows(IOException.class, () -> send(senderFile, server, KEY));
+            assertTrue(declined.getMessage().contains("declined"), declined.toString());
+        }
+        assertDirectoryEmpty(downloadDir);
+    }
+
+    @Test
+    void cancellingTheSenderAbortsAndCleansUp() throws Exception {
+        Path senderFile = largeFile();
+        Path downloadDir = tempDir.resolve("received");
+        CountDownLatch receiverFailed = new CountDownLatch(1);
+        try (FileServer server = startServer(downloadDir, (meta, peer) -> KEY.toCharArray(), progress -> {
+            if (progress.status() == TransferStatus.FAILED) {
+                receiverFailed.countDown();
+            }
+        })) {
+            FileClient client = new FileClient();
+            assertThrows(CancellationException.class, () -> client.sendFile(
+                    senderFile, "127.0.0.1", server.getPort(), PIN, KEY.toCharArray(), progress -> {
+                        if (progress.status() == TransferStatus.TRANSFERRING && progress.bytesProcessed() > 0) {
+                            client.cancel();
+                        }
+                    }));
+            assertTrue(receiverFailed.await(5, TimeUnit.SECONDS));
+            assertDirectoryEmpty(downloadDir);
+        }
+    }
+
+    @Test
+    void stoppingTheServerDisconnectsPeers() throws Exception {
+        FileServer server = startServer(tempDir.resolve("received"), (meta, peer) -> KEY.toCharArray(), null);
+        try (Socket peer = new Socket("127.0.0.1", server.getPort())) {
+            Thread.sleep(200);
+            server.stop();
+            peer.setSoTimeout(3_000);
+            try {
+                assertEquals(-1, peer.getInputStream().read());
+            } catch (SocketException reset) {
+                // Also a disconnect
+            }
+        }
+    }
+
+    @Test
+    void repeatedWrongPinsLockTheSenderOut() throws Exception {
+        Path senderFile = tempDir.resolve("a.txt");
+        Files.writeString(senderFile, "x");
+        try (FileServer server = startServer(tempDir.resolve("received"), (meta, peer) -> KEY.toCharArray(), null)) {
+            for (int i = 0; i < AppConfig.MAX_PIN_ATTEMPTS; i++) {
+                assertThrows(SecurityException.class, () -> new FileClient().sendFile(
+                        senderFile, "127.0.0.1", server.getPort(), "bad", KEY.toCharArray(), null));
+            }
+            SecurityException locked = assertThrows(SecurityException.class, () -> send(senderFile, server, KEY));
+            assertTrue(locked.getMessage().contains("Too many"), locked.getMessage());
+        }
+    }
+
+    @Test
+    void oversizedFileIsRefusedBeforePrompting() throws Exception {
+        try (FileServer server = startServer(tempDir.resolve("received"),
+                (meta, peer) -> fail("must not prompt"), null);
+             Socket socket = new Socket("127.0.0.1", server.getPort())) {
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            TransferProtocol.sendAuthToken(out, PIN);
+            assertTrue(TransferProtocol.readAuthResponse(in).accepted());
+            TransferProtocol.writeMetadata(out, new FileMetadata(
+                    "huge.bin", Long.MAX_VALUE / 2, new byte[16], new byte[12], "0".repeat(64), Long.MAX_VALUE));
+            TransferProtocol.TransferAck ack = TransferProtocol.readTransferAck(in);
+            assertFalse(ack.success());
+            assertTrue(ack.message().contains("disk space"), ack.message());
+        }
+    }
+
+    @Test
+    void longFilenameAndEmptyFileTransfer() throws Exception {
+        // Windows limits the whole path to 260 characters in some setups, so stay just under 255
+        Path senderFile = tempDir.resolve("n".repeat(245) + ".txt");
+        Files.createFile(senderFile);
+        Path downloadDir = tempDir.resolve("received");
+        try (FileServer server = startServer(downloadDir, (meta, peer) -> KEY.toCharArray(), null)) {
+            send(senderFile, server, KEY);
+            assertTrue(Files.exists(downloadDir.resolve(senderFile.getFileName())));
+        }
+    }
+
+    private static final String PIN = "2468";
+    private static final String KEY = "SharedKey";
+
+    private static FileServer startServer(Path dir, PassphraseProvider provider, TransferListener listener)
+            throws IOException {
+        FileServer server = new FileServer(new AccessControlService(PIN), dir, provider, listener);
+        server.start(0);
+        return server;
+    }
+
+    private static FileMetadata send(Path file, FileServer server, String passphrase) throws Exception {
+        return new FileClient().sendFile(file, "127.0.0.1", server.getPort(), PIN, passphrase.toCharArray(), null);
+    }
+
+    /** Larger than the socket buffers, so the sender is still writing when the receiver replies. */
+    private Path largeFile() throws IOException {
+        return Files.write(tempDir.resolve("large.bin"), new byte[40 * 1024 * 1024]);
+    }
+
+    private static void assertDirectoryEmpty(Path dir) throws IOException {
+        try (var files = Files.list(dir)) {
+            assertEquals(0, files.count());
         }
     }
 

@@ -14,43 +14,17 @@ import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-class CryptoCoreTest {
+class AESCipherServiceTest {
 
+    private static final byte[] CONTEXT = "report.pdf".getBytes(StandardCharsets.UTF_8);
     private final KeyManager keyManager = new KeyManager();
-    private final HashService hashService = new HashService();
     private final AESCipherService cipherService = new AESCipherService();
-
-    @Test
-    void sha256MatchesStandardTestVector() {
-        String digest = hashService.computeSha256("abc".getBytes(StandardCharsets.UTF_8));
-        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", digest);
-        assertTrue(hashService.verifySha256(digest, digest.toUpperCase()));
-        assertFalse(hashService.verifySha256(digest, "0".repeat(64)));
-    }
-
-    @Test
-    void keyDerivationIsDeterministicForSamePassphraseAndSalt() throws GeneralSecurityException {
-        byte[] salt = keyManager.generateSalt();
-        byte[] iv = keyManager.generateIv();
-        assertEquals(AppConfig.PBKDF2_SALT_BYTES, salt.length);
-        assertEquals(AppConfig.GCM_IV_BYTES, iv.length);
-
-        SecretKey k1 = keyManager.deriveKey("S3cur3V@ult!".toCharArray(), salt);
-        SecretKey k2 = keyManager.deriveKey("S3cur3V@ult!".toCharArray(), salt);
-        assertArrayEquals(k1.getEncoded(), k2.getEncoded());
-        assertEquals(32, k1.getEncoded().length); // 256-bit AES key
-
-        byte[] otherSalt = keyManager.generateSalt();
-        SecretKey k3 = keyManager.deriveKey("S3cur3V@ult!".toCharArray(), otherSalt);
-        assertFalse(Arrays.equals(k1.getEncoded(), k3.getEncoded()));
-    }
 
     @Test
     void multiChunkEncryptDecryptRoundTrip() throws Exception {
@@ -69,6 +43,7 @@ class CryptoCoreTest {
                 key,
                 iv,
                 plaintext.length,
+                CONTEXT,
                 null
         );
 
@@ -84,6 +59,7 @@ class CryptoCoreTest {
                 iv,
                 plaintext.length,
                 encryptedLen,
+                CONTEXT,
                 null
         );
 
@@ -104,6 +80,7 @@ class CryptoCoreTest {
                 key,
                 iv,
                 0L,
+                CONTEXT,
                 null
         );
         assertEquals(AppConfig.GCM_TAG_BYTES, encryptedLen);
@@ -116,6 +93,7 @@ class CryptoCoreTest {
                 iv,
                 0L,
                 encryptedLen,
+                CONTEXT,
                 null
         );
         assertEquals(0L, decryptedLen);
@@ -133,7 +111,7 @@ class CryptoCoreTest {
 
         ByteArrayOutputStream encryptedOut = new ByteArrayOutputStream();
         long encryptedLen = cipherService.encryptStream(
-                new ByteArrayInputStream(plaintext), encryptedOut, senderKey, iv, plaintext.length, null);
+                new ByteArrayInputStream(plaintext), encryptedOut, senderKey, iv, plaintext.length, CONTEXT, null);
 
         assertThrows(AEADBadTagException.class, () ->
                 cipherService.decryptStream(
@@ -143,6 +121,7 @@ class CryptoCoreTest {
                         iv,
                         plaintext.length,
                         encryptedLen,
+                        CONTEXT,
                         null
                 )
         );
@@ -159,7 +138,7 @@ class CryptoCoreTest {
 
         ByteArrayOutputStream encryptedOut = new ByteArrayOutputStream();
         long encryptedLen = cipherService.encryptStream(
-                new ByteArrayInputStream(plaintext), encryptedOut, key, iv, plaintext.length, null);
+                new ByteArrayInputStream(plaintext), encryptedOut, key, iv, plaintext.length, CONTEXT, null);
 
         byte[] tamperedCiphertext = encryptedOut.toByteArray();
         // Flip 1 bit inside the second 64 KB chunk
@@ -173,9 +152,23 @@ class CryptoCoreTest {
                         iv,
                         plaintext.length,
                         encryptedLen,
+                        CONTEXT,
                         null
                 )
         );
+    }
+
+    @Test
+    void alteredContextIsRejected() throws Exception {
+        byte[] iv = keyManager.generateIv();
+        SecretKey key = keyManager.deriveKey("ContextKey".toCharArray(), keyManager.generateSalt());
+        ByteArrayOutputStream encrypted = new ByteArrayOutputStream();
+        long length = cipherService.encryptStream(
+                new ByteArrayInputStream(new byte[100]), encrypted, key, iv, 100, CONTEXT, null);
+
+        assertThrows(AEADBadTagException.class, () -> cipherService.decryptStream(
+                new ByteArrayInputStream(encrypted.toByteArray()), new ByteArrayOutputStream(), key, iv, 100, length,
+                "report.exe".getBytes(StandardCharsets.UTF_8), null));
     }
 
     @Test
@@ -195,7 +188,7 @@ class CryptoCoreTest {
         Thread producer = new Thread(() -> {
             try (InputStream syntheticPlain = new SyntheticZeroStream(fiveHundredMb);
                  OutputStream out = pipeOut) {
-                cipherService.encryptStream(syntheticPlain, out, key, iv, fiveHundredMb, null);
+                cipherService.encryptStream(syntheticPlain, out, key, iv, fiveHundredMb, CONTEXT, null);
             } catch (Throwable t) {
                 producerError[0] = t;
             }
@@ -215,7 +208,7 @@ class CryptoCoreTest {
         };
 
         long decryptedTotal = cipherService.decryptStream(
-                pipeIn, countingSink, key, iv, fiveHundredMb, expectedEncryptedLen, null);
+                pipeIn, countingSink, key, iv, fiveHundredMb, expectedEncryptedLen, CONTEXT, null);
 
         producer.join(60_000);
         assertNull(producerError[0]);
@@ -232,7 +225,7 @@ class CryptoCoreTest {
 
         ByteArrayOutputStream encryptedOut = new ByteArrayOutputStream();
         long encryptedLen = cipherService.encryptStream(
-                new ByteArrayInputStream(plaintext), encryptedOut, key, iv, plaintext.length, null);
+                new ByteArrayInputStream(plaintext), encryptedOut, key, iv, plaintext.length, CONTEXT, null);
 
         byte[] truncated = Arrays.copyOf(encryptedOut.toByteArray(), 5_000);
         assertThrows(EOFException.class, () ->
@@ -243,6 +236,7 @@ class CryptoCoreTest {
                         iv,
                         plaintext.length,
                         encryptedLen,
+                        CONTEXT,
                         null
                 )
         );

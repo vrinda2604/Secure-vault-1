@@ -8,6 +8,7 @@ import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -60,7 +61,11 @@ public final class KeyManager {
         try {
             SecretKeyFactory factory = SecretKeyFactory.getInstance(AppConfig.KEY_DERIVATION_ALGORITHM);
             byte[] keyBytes = factory.generateSecret(spec).getEncoded();
-            return new SecretKeySpec(keyBytes, AppConfig.CIPHER_ALGORITHM);
+            try {
+                return new SecretKeySpec(keyBytes, AppConfig.CIPHER_ALGORITHM);
+            } finally {
+                Arrays.fill(keyBytes, (byte) 0);
+            }
         } finally {
             spec.clearPassword();
         }
@@ -77,7 +82,7 @@ public final class KeyManager {
         try {
             return deriveKey(chars, salt);
         } finally {
-            java.util.Arrays.fill(chars, '\0');
+            Arrays.fill(chars, '\0');
         }
     }
 }

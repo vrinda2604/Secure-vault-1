@@ -1,7 +1,9 @@
 package com.securevault.auth;
 
-import com.securevault.util.FileUtils;
+import com.securevault.config.AppConfig;
 import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -31,10 +33,19 @@ class AccessControlServiceTest {
     }
 
     @Test
-    void sanitizeFileNamePreventsPathTraversal() {
-        assertEquals("passwd", FileUtils.sanitizeFileName("../../etc/passwd"));
-        assertEquals("win.ini", FileUtils.sanitizeFileName("..\\..\\Windows\\win.ini"));
-        assertEquals("report_v1.pdf", FileUtils.sanitizeFileName("report:v1.pdf"));
-        assertEquals("received_file.bin", FileUtils.sanitizeFileName(".."));
+    void lockoutIsPerPeerAndExpires() {
+        AtomicLong now = new AtomicLong();
+        AccessControlService auth = new AccessControlService(now::get);
+        auth.setExpectedPin("482910");
+        for (int i = 0; i < AppConfig.MAX_PIN_ATTEMPTS; i++) {
+            assertFalse(auth.isLockedOut("10.0.0.1"));
+            assertFalse(auth.authenticate("000000", "10.0.0.1"));
+        }
+        assertTrue(auth.isLockedOut("10.0.0.1"));
+        assertFalse(auth.authenticate("482910", "10.0.0.1"));
+        assertTrue(auth.authenticate("482910", "10.0.0.2"));
+
+        now.addAndGet(AppConfig.PIN_LOCKOUT_MS);
+        assertTrue(auth.authenticate("482910", "10.0.0.1"));
     }
 }

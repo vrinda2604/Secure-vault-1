@@ -2,6 +2,7 @@ package com.securevault.ui;
 
 import com.securevault.auth.AccessControlService;
 import com.securevault.config.AppConfig;
+import com.securevault.crypto.EncryptedFileService;
 import com.securevault.model.FileMetadata;
 import com.securevault.model.TransferProgress;
 import com.securevault.model.TransferStatus;
@@ -13,6 +14,7 @@ import com.securevault.util.LoggerUtil;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JDialog;
 import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
@@ -21,6 +23,8 @@ import javax.swing.JPasswordField;
 import javax.swing.JProgressBar;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
+import javax.swing.SwingWorker;
+import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
 import java.awt.BorderLayout;
 import java.awt.Color;
@@ -29,10 +33,14 @@ import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -50,7 +58,7 @@ public final class ReceivePanelController extends JPanel {
     private FileServer fileServer;
 
     private final JTextField portField = new JTextField(String.valueOf(AppConfig.DEFAULT_PORT));
-    private final JTextField sessionPinField = new JTextField();
+    private final JTextField sessionPinField = new JTextField(generatePin());
     private final JTextField downloadDirField = new JTextField(downloadDir.toString());
     private final JCheckBox presetPassphraseCheck = new JCheckBox("Use preset passphrase (otherwise prompt on arrival)");
     private final JPasswordField presetPassphraseField = new JPasswordField();
@@ -59,6 +67,8 @@ public final class ReceivePanelController extends JPanel {
     private final JButton openDirButton = new JButton("Open Folder");
     private final JButton toggleServerButton = new JButton("Start Receiver");
     private final JButton applyPinButton = new JButton("Update PIN");
+
+    private final JButton decryptEncButton = new JButton("Decrypt .enc File...");
 
     private final JLabel serverStateLabel = new JLabel("Server Stopped");
     private final JProgressBar progressBar = new JProgressBar(0, 100);
@@ -100,7 +110,7 @@ public final class ReceivePanelController extends JPanel {
         gbc.gridx = 0;
         gbc.gridy = 1;
         gbc.weightx = 0;
-        panel.add(new JLabel("Session PIN (optional):"), gbc);
+        panel.add(new JLabel("Session PIN (clear for none):"), gbc);
 
         gbc.gridx = 1;
         gbc.weightx = 1.0;
@@ -148,10 +158,14 @@ public final class ReceivePanelController extends JPanel {
         panel.add(presetPassphraseField, gbc);
         gbc.gridwidth = 1;
 
-        // Row 5: Server state badge
-        gbc.gridx = 0;
+        // Row 5: Server state badge, offline decryption
+        gbc.gridx = 2;
         gbc.gridy = 5;
-        gbc.gridwidth = 3;
+        gbc.weightx = 0;
+        panel.add(decryptEncButton, gbc);
+
+        gbc.gridx = 0;
+        gbc.gridwidth = 2;
         serverStateLabel.setFont(serverStateLabel.getFont().deriveFont(Font.BOLD));
         serverStateLabel.setForeground(Color.DARK_GRAY);
         panel.add(serverStateLabel, gbc);
@@ -181,6 +195,55 @@ public final class ReceivePanelController extends JPanel {
         openDirButton.addActionListener(e -> openDownloadDirectory());
         applyPinButton.addActionListener(e -> applyPinUpdate());
         toggleServerButton.addActionListener(e -> toggleServer());
+        decryptEncButton.addActionListener(e -> decryptEncFile());
+    }
+
+    /** Access control is on by default; the user reads this PIN out to the sender. */
+    private static String generatePin() {
+        return String.format("%06d", new SecureRandom().nextInt(1_000_000));
+    }
+
+    private void decryptEncFile() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("Select .enc File to Decrypt");
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        Path encryptedFile = chooser.getSelectedFile().toPath();
+        char[] passphrase = promptForPassphrase("Encrypted file: " + encryptedFile.getFileName());
+        if (passphrase == null || passphrase.length == 0) {
+            return;
+        }
+        Path targetDir = downloadDir;
+        decryptEncButton.setEnabled(false);
+        new SwingWorker<Path, Void>() {
+            @Override
+            protected Path doInBackground() throws Exception {
+                try {
+                    return new EncryptedFileService().decryptFile(encryptedFile, targetDir, passphrase);
+                } finally {
+                    Arrays.fill(passphrase, '\0');
+                }
+            }
+
+            @Override
+            protected void done() {
+                decryptEncButton.setEnabled(true);
+                try {
+                    Path saved = get();
+                    LoggerUtil.info("Decrypted " + encryptedFile + " to " + saved);
+                    JOptionPane.showMessageDialog(ReceivePanelController.this,
+                            "Decrypted and SHA-256 verified. Saved to: " + saved,
+                            "File Decrypted", JOptionPane.INFORMATION_MESSAGE);
+                } catch (Exception ex) {
+                    String reason = FileUtils.describe(ex.getCause() != null ? ex.getCause() : ex);
+                    LoggerUtil.warn("Could not decrypt " + encryptedFile + ": " + reason);
+                    JOptionPane.showMessageDialog(ReceivePanelController.this,
+                            "Could not decrypt the file: " + reason,
+                            "Decryption Failed", JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        }.execute();
     }
 
     private void chooseDownloadDirectory() {
@@ -210,16 +273,33 @@ public final class ReceivePanelController extends JPanel {
         }
     }
 
-    private void applyPinUpdate() {
+    private boolean applyPin() {
         try {
             accessControlService.setExpectedPin(sessionPinField.getText());
+            return true;
+        } catch (IllegalArgumentException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Invalid PIN", JOptionPane.WARNING_MESSAGE);
+            return false;
+        }
+    }
+
+    private void showListeningState() {
+        serverStateLabel.setText("Listening on " + String.join(", ", FileServer.getLocalLanAddresses())
+                + "  port " + fileServer.getPort()
+                + (accessControlService.isPinRequired() ? "  [PIN Protected]" : "  [No PIN]"));
+        serverStateLabel.setForeground(SUCCESS_GREEN);
+    }
+
+    private void applyPinUpdate() {
+        if (applyPin()) {
             String mode = accessControlService.isPinRequired()
                     ? "Session PIN updated (PIN required)"
                     : "Session PIN cleared (open access)";
             LoggerUtil.info(mode);
             updateStatus(TransferStatus.IDLE, mode);
-        } catch (IllegalArgumentException ex) {
-            JOptionPane.showMessageDialog(this, ex.getMessage(), "Invalid PIN", JOptionPane.WARNING_MESSAGE);
+            if (fileServer != null) {
+                showListeningState();
+            }
         }
     }
 
@@ -245,16 +325,15 @@ public final class ReceivePanelController extends JPanel {
             return;
         }
 
-        accessControlService.setExpectedPin(sessionPinField.getText());
+        if (!applyPin()) {
+            return;
+        }
 
         PassphraseProvider passphraseProvider = this::obtainPassphraseForTransfer;
         fileServer = new FileServer(accessControlService, downloadDir, passphraseProvider, this::onTransferProgress);
         try {
             fileServer.start(port);
-            String lanIps = String.join(", ", FileServer.getLocalLanAddresses());
-            serverStateLabel.setText("Listening on " + lanIps + ":" + fileServer.getPort()
-                    + (accessControlService.isPinRequired() ? "  [PIN Protected]" : "  [No PIN]"));
-            serverStateLabel.setForeground(SUCCESS_GREEN);
+            showListeningState();
             toggleServerButton.setText("Stop Receiver");
             portField.setEditable(false);
             updateStatus(TransferStatus.IDLE, "Ready for incoming peer transfers...");
@@ -286,27 +365,10 @@ public final class ReceivePanelController extends JPanel {
         }
 
         AtomicReference<char[]> result = new AtomicReference<>();
-        Runnable promptTask = () -> {
-            JPasswordField pwd = new JPasswordField();
-            Object[] message = {
-                    "Incoming Encrypted File from: " + peerAddress,
-                    "File: " + metadata.getFileName() + " (" + FileUtils.formatByteSize(metadata.getFileSize()) + ")",
-                    "SHA-256: " + metadata.getSha256Hash().substring(0, 16) + "...",
-                    " ",
-                    "Enter shared decryption passphrase:",
-                    pwd
-            };
-            int choice = JOptionPane.showConfirmDialog(
-                    this,
-                    message,
-                    "SecureVault — Passphrase Required",
-                    JOptionPane.OK_CANCEL_OPTION,
-                    JOptionPane.QUESTION_MESSAGE
-            );
-            if (choice == JOptionPane.OK_OPTION) {
-                result.set(pwd.getPassword());
-            }
-        };
+        Runnable promptTask = () -> result.set(promptForPassphrase(
+                "Incoming Encrypted File from: " + peerAddress,
+                "File: " + metadata.getFileName() + " (" + FileUtils.formatByteSize(metadata.getFileSize()) + ")",
+                "SHA-256: " + metadata.getSha256Hash().substring(0, 16) + "..."));
 
         if (SwingUtilities.isEventDispatchThread()) {
             promptTask.run();
@@ -324,8 +386,41 @@ public final class ReceivePanelController extends JPanel {
         return result.get();
     }
 
+    /**
+     * Shows a modal passphrase prompt that closes itself if left unanswered, so that an ignored
+     * request cannot occupy a receiver thread indefinitely.
+     *
+     * @return the passphrase, or {@code null} if cancelled or timed out
+     */
+    private char[] promptForPassphrase(String... details) {
+        JPasswordField pwd = new JPasswordField();
+        Object[] message = Arrays.copyOf(details, details.length + 3, Object[].class);
+        message[details.length] = " ";
+        message[details.length + 1] = "Enter shared decryption passphrase:";
+        message[details.length + 2] = pwd;
+
+        JOptionPane pane = new JOptionPane(message, JOptionPane.QUESTION_MESSAGE, JOptionPane.OK_CANCEL_OPTION);
+        JDialog dialog = pane.createDialog(this, "SecureVault — Passphrase Required");
+        dialog.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowOpened(WindowEvent e) {
+                pwd.requestFocusInWindow();
+            }
+        });
+        Timer timeout = new Timer(AppConfig.PASSPHRASE_PROMPT_TIMEOUT_MS, e -> dialog.setVisible(false));
+        timeout.setRepeats(false);
+        timeout.start();
+        dialog.setVisible(true); // blocks until answered or timed out
+        timeout.stop();
+        dialog.dispose();
+        return Integer.valueOf(JOptionPane.OK_OPTION).equals(pane.getValue()) ? pwd.getPassword() : null;
+    }
+
     private void onTransferProgress(TransferProgress progress) {
         SwingUtilities.invokeLater(() -> {
+            if (fileServer == null) {
+                return; // Late event from a transfer aborted by stopping the receiver
+            }
             int pct = progress.getPercentage();
             progressBar.setValue(pct);
             if (progress.status() == TransferStatus.COMPLETED) {

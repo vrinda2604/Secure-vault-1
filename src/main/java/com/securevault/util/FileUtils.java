@@ -2,11 +2,17 @@ package com.securevault.util;
 
 import com.securevault.config.AppConfig;
 
+import javax.crypto.AEADBadTagException;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -14,6 +20,8 @@ import java.util.UUID;
  * File system utilities for safe filename sanitization, atomic staging, cleanup, and formatting.
  */
 public final class FileUtils {
+
+    private static final int MAX_EXTENSION_LENGTH = 20;
 
     private FileUtils() {
     }
@@ -31,24 +39,47 @@ public final class FileUtils {
         int lastSep = Math.max(lastForward, lastBack);
         String baseName = lastSep >= 0 ? rawName.substring(lastSep + 1) : rawName;
 
-        // Remove control characters and reserved OS filename characters
-        String cleaned = baseName.replaceAll("[\\x00-\\x1F<>:\"/\\\\|?*]", "_").trim();
-        if (cleaned.isEmpty() || ".".equals(cleaned) || "..".equals(cleaned)) {
-            cleaned = "received_file.bin";
+        // Replace control characters, reserved OS characters, and the bidirectional overrides
+        // that can disguise an extension ("exe.pdf" for a file that is really "fdp.exe")
+        String cleaned = baseName
+                .replaceAll("[\\x00-\\x1F\\x7F<>:\"/\\\\|?*\\u202A-\\u202E\\u2066-\\u2069]", "_");
+        // Windows silently drops trailing dots and spaces
+        cleaned = cleaned.replaceAll("[. ]+$", "").trim();
+        if (cleaned.isEmpty()) {
+            return "received_file.bin";
         }
-        if (cleaned.length() > AppConfig.MAX_FILENAME_LENGTH) {
-            cleaned = cleaned.substring(0, AppConfig.MAX_FILENAME_LENGTH);
+        // Windows device names are reserved with or without an extension
+        if (cleaned.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?")) {
+            cleaned = "_" + cleaned;
         }
-        return cleaned;
+        return withSuffix(cleaned, "");
     }
 
     /**
-     * Creates a unique temporary staging file inside the target directory.
+     * Inserts {@code suffix} before the extension, shortening the stem to respect the name limit.
      */
-    public static Path createTempPartFile(Path targetDir, String safeFileName) throws IOException {
+    private static String withSuffix(String name, String suffix) {
+        int dot = name.lastIndexOf('.');
+        boolean hasExtension = dot > 0 && name.length() - dot <= MAX_EXTENSION_LENGTH;
+        String stem = hasExtension ? name.substring(0, dot) : name;
+        String ext = hasExtension ? name.substring(dot) : "";
+        int maxStem = AppConfig.MAX_FILENAME_LENGTH - suffix.length() - ext.length();
+        if (stem.length() > maxStem) {
+            stem = stem.substring(0, maxStem);
+            if (ext.isEmpty() && suffix.isEmpty()) {
+                stem = stem.replaceAll("[. ]+$", "");
+            }
+        }
+        return stem + suffix + ext;
+    }
+
+    /**
+     * Returns a unique temporary staging path inside the target directory. The original name is
+     * deliberately not included, since a long one would push the temp name past the OS limit.
+     */
+    public static Path createTempPartFile(Path targetDir) throws IOException {
         Files.createDirectories(targetDir);
-        String tempName = "." + safeFileName + "." + UUID.randomUUID().toString().substring(0, 8) + ".part";
-        return targetDir.resolve(tempName);
+        return targetDir.resolve(".securevault-" + UUID.randomUUID() + ".part");
     }
 
     /**
@@ -57,38 +88,28 @@ public final class FileUtils {
     public static Path resolveUniqueDestination(Path targetDir, String safeFileName) throws IOException {
         Files.createDirectories(targetDir);
         Path candidate = targetDir.resolve(safeFileName);
-        if (!Files.exists(candidate)) {
-            return candidate;
-        }
-
-        String stem = safeFileName;
-        String ext = "";
-        int dotIndex = safeFileName.lastIndexOf('.');
-        if (dotIndex > 0) {
-            stem = safeFileName.substring(0, dotIndex);
-            ext = safeFileName.substring(dotIndex);
-        }
-
         int counter = 1;
         while (Files.exists(candidate)) {
-            candidate = targetDir.resolve(stem + " (" + counter + ")" + ext);
+            candidate = targetDir.resolve(withSuffix(safeFileName, " (" + counter + ")"));
             counter++;
         }
         return candidate;
     }
 
     /**
-     * Atomically promotes a verified temporary file to its final destination path.
+     * Moves a verified temporary file to its final name, never replacing an existing file.
+     * Synchronized so that concurrent transfers of the same filename each get their own name.
      */
-    public static Path promoteTempFile(Path tempFile, Path targetDir, String rawFileName) throws IOException {
+    public static synchronized Path promoteTempFile(Path tempFile, Path targetDir, String rawFileName) throws IOException {
         String safeName = sanitizeFileName(rawFileName);
-        Path destination = resolveUniqueDestination(targetDir, safeName);
-        try {
-            Files.move(tempFile, destination, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException atomicUnsupported) {
-            Files.move(tempFile, destination, StandardCopyOption.REPLACE_EXISTING);
+        while (true) {
+            Path destination = resolveUniqueDestination(targetDir, safeName);
+            try {
+                return Files.move(tempFile, destination);
+            } catch (FileAlreadyExistsException ex) {
+                // Another program took the name between the check and the move; pick the next one
+            }
         }
-        return destination;
     }
 
     /**
@@ -105,6 +126,28 @@ public final class FileUtils {
         } catch (IOException ex) {
             LoggerUtil.warn("Failed to delete temporary file " + path + ": " + ex.getMessage());
         }
+    }
+
+    /**
+     * Turns an I/O failure into a message a user can act on; many carry no message, or a cryptic one.
+     */
+    public static String describe(Throwable error) {
+        if (error instanceof UnknownHostException) {
+            return "Unknown host: " + error.getMessage();
+        }
+        if (error instanceof ConnectException) {
+            return "Could not connect. Check the IP address and port, and that the receiver is started.";
+        }
+        if (error instanceof SocketTimeoutException) {
+            return "The other device stopped responding";
+        }
+        if (error instanceof EOFException || error instanceof SocketException) {
+            return "The connection was lost";
+        }
+        if (error instanceof AEADBadTagException) {
+            return "Wrong passphrase, or the data was modified";
+        }
+        return error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
     }
 
     /**
@@ -125,13 +168,14 @@ public final class FileUtils {
     }
 
     /**
-     * Produces a compact hex dump of the leading bytes of a file (useful for proving ciphertext entropy).
+     * Produces a compact hex dump of part of a file (useful for proving ciphertext entropy).
      */
-    public static String hexPreview(Path file, int maxBytes) throws IOException {
+    public static String hexPreview(Path file, long offset, int maxBytes) throws IOException {
         int limit = Math.max(1, maxBytes);
         byte[] buffer = new byte[limit];
         int read;
         try (InputStream in = Files.newInputStream(file)) {
+            in.skipNBytes(offset);
             read = in.readNBytes(buffer, 0, limit);
         }
         StringBuilder sb = new StringBuilder();

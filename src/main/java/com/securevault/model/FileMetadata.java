@@ -2,7 +2,10 @@ package com.securevault.model;
 
 import com.securevault.config.AppConfig;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -52,7 +55,7 @@ public final class FileMetadata {
         this.fileSize = fileSize;
         this.salt = Arrays.copyOf(salt, salt.length);
         this.iv = Arrays.copyOf(iv, iv.length);
-        this.sha256Hash = sha256Hash.toLowerCase();
+        this.sha256Hash = sha256Hash.toLowerCase(Locale.ROOT);
         this.encryptedPayloadLength = encryptedPayloadLength;
     }
 
@@ -78,6 +81,20 @@ public final class FileMetadata {
 
     public long getEncryptedPayloadLength() {
         return encryptedPayloadLength;
+    }
+
+    /**
+     * The fields sent in the clear, encoded for authentication by AES-GCM so that altering the
+     * filename, size or hash in transit makes decryption fail. (Changing the salt or IV already does.)
+     */
+    public byte[] toAuthenticatedContext() {
+        byte[] name = fileName.getBytes(StandardCharsets.UTF_8);
+        byte[] hash = sha256Hash.getBytes(StandardCharsets.US_ASCII);
+        return ByteBuffer.allocate(Long.BYTES + hash.length + name.length)
+                .putLong(fileSize)
+                .put(hash)
+                .put(name)
+                .array();
     }
 
     @Override

@@ -1,8 +1,7 @@
 package com.securevault.ui;
 
 import com.securevault.config.AppConfig;
-import com.securevault.crypto.AESCipherService;
-import com.securevault.crypto.KeyManager;
+import com.securevault.crypto.EncryptedFileService;
 import com.securevault.model.FileMetadata;
 import com.securevault.model.TransferProgress;
 import com.securevault.model.TransferStatus;
@@ -10,7 +9,6 @@ import com.securevault.network.FileClient;
 import com.securevault.util.FileUtils;
 import com.securevault.util.LoggerUtil;
 
-import javax.crypto.SecretKey;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
@@ -31,15 +29,12 @@ import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 
 /**
  * Swing Send panel backed by SwingWorker for non-blocking encrypted P2P file transmission.
@@ -60,12 +55,14 @@ public final class SendPanelController extends JPanel {
 
     private final JButton browseButton = new JButton("Browse...");
     private final JButton sendButton = new JButton("Encrypt & Send File");
-    private final JButton exportEncButton = new JButton("Export .enc (Demo)");
+    private final JButton cancelButton = new JButton("Cancel");
+    private final JButton exportEncButton = new JButton("Export .enc...");
 
     private final JProgressBar progressBar = new JProgressBar(0, 100);
     private final JLabel statusLabel = new JLabel("Status: Ready to send");
 
     private Path selectedFile;
+    private FileClient activeClient;
 
     public SendPanelController() {
         setLayout(new BorderLayout(12, 12));
@@ -161,6 +158,8 @@ public final class SendPanelController extends JPanel {
         JPanel buttonsPanel = new JPanel();
         sendButton.setFont(sendButton.getFont().deriveFont(Font.BOLD));
         buttonsPanel.add(sendButton);
+        cancelButton.setEnabled(false);
+        buttonsPanel.add(cancelButton);
         buttonsPanel.add(exportEncButton);
 
         gbc.gridx = 0;
@@ -193,6 +192,7 @@ public final class SendPanelController extends JPanel {
 
         browseButton.addActionListener(e -> chooseFile());
         sendButton.addActionListener(e -> startSendTransfer());
+        cancelButton.addActionListener(e -> cancelTransfer());
         exportEncButton.addActionListener(e -> exportEncryptedCopy());
     }
 
@@ -208,6 +208,14 @@ public final class SendPanelController extends JPanel {
             } catch (IOException ex) {
                 fileInfoLabel.setText("Unable to read file size: " + ex.getMessage());
             }
+        }
+    }
+
+    /** Aborts the transfer in progress, if any. */
+    public void cancelTransfer() {
+        if (activeClient != null) {
+            cancelButton.setEnabled(false);
+            activeClient.cancel();
         }
     }
 
@@ -246,12 +254,14 @@ public final class SendPanelController extends JPanel {
         progressBar.setValue(0);
         progressBar.setString("0%");
         updateStatus(TransferStatus.CONNECTING, "Initializing secure transfer...");
+        FileClient client = new FileClient();
+        activeClient = client;
+        cancelButton.setEnabled(true);
 
         SwingWorker<FileMetadata, TransferProgress> worker = new SwingWorker<>() {
             @Override
             protected FileMetadata doInBackground() throws Exception {
                 try {
-                    FileClient client = new FileClient();
                     return client.sendFile(selectedFile, host, port, pin, passphrase, this::publish);
                 } finally {
                     Arrays.fill(passphrase, '\0');
@@ -269,6 +279,8 @@ public final class SendPanelController extends JPanel {
 
             @Override
             protected void done() {
+                activeClient = null;
+                cancelButton.setEnabled(false);
                 setControlsEnabled(true);
                 try {
                     FileMetadata metadata = get();
@@ -279,13 +291,22 @@ public final class SendPanelController extends JPanel {
                                     + " (" + metadata.getSha256Hash().substring(0, 12) + "...)");
                 } catch (Exception ex) {
                     Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    progressBar.setValue(0);
+                    progressBar.setString("0%");
+                    if (cause instanceof CancellationException) {
+                        updateStatus(TransferStatus.CANCELLED, "Transfer cancelled");
+                        LoggerUtil.info("Outbound transfer cancelled by user");
+                        return;
+                    }
+                    String reason = FileUtils.describe(cause);
+                    LoggerUtil.warn("Outbound transfer failed: " + reason);
                     TransferStatus failureStatus = (cause instanceof SecurityException)
                             ? TransferStatus.AUTH_FAILED
                             : TransferStatus.FAILED;
-                    updateStatus(failureStatus, cause.getMessage());
+                    updateStatus(failureStatus, reason);
                     JOptionPane.showMessageDialog(
                             SendPanelController.this,
-                            cause.getMessage(),
+                            "The file was not sent: " + reason,
                             "Transfer Failed",
                             JOptionPane.ERROR_MESSAGE
                     );
@@ -317,26 +338,20 @@ public final class SendPanelController extends JPanel {
         }
 
         Path outEnc = chooser.getSelectedFile().toPath();
+        if (Files.exists(outEnc) && JOptionPane.showConfirmDialog(this,
+                outEnc.getFileName() + " already exists. Replace it?", "Replace File",
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
+            Arrays.fill(passphrase, '\0');
+            return;
+        }
         setControlsEnabled(false);
 
         SwingWorker<String, Void> worker = new SwingWorker<>() {
             @Override
             protected String doInBackground() throws Exception {
                 try {
-                    KeyManager km = new KeyManager();
-                    AESCipherService cipher = new AESCipherService();
-                    byte[] salt = km.generateSalt();
-                    byte[] iv = km.generateIv();
-                    SecretKey key = km.deriveKey(passphrase, salt);
-                    long size = Files.size(selectedFile);
-
-                    try (InputStream in = new BufferedInputStream(Files.newInputStream(selectedFile), AppConfig.CHUNK_SIZE);
-                         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(outEnc), AppConfig.CHUNK_SIZE))) {
-                        out.write(salt);
-                        out.write(iv);
-                        cipher.encryptStream(in, out, key, iv, size, null);
-                    }
-                    return FileUtils.hexPreview(outEnc, 128);
+                    long ciphertextOffset = new EncryptedFileService().encryptFile(selectedFile, outEnc, passphrase);
+                    return FileUtils.hexPreview(outEnc, ciphertextOffset, 128);
                 } finally {
                     Arrays.fill(passphrase, '\0');
                 }
@@ -359,7 +374,7 @@ public final class SendPanelController extends JPanel {
                     );
                 } catch (Exception ex) {
                     Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-                    JOptionPane.showMessageDialog(SendPanelController.this, cause.getMessage(),
+                    JOptionPane.showMessageDialog(SendPanelController.this, FileUtils.describe(cause),
                             "Export Error", JOptionPane.ERROR_MESSAGE);
                 }
             }

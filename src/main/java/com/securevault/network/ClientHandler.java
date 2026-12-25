@@ -18,6 +18,7 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.file.Files;
@@ -62,24 +63,33 @@ public final class ClientHandler implements Runnable {
         String peerAddress = socket.getRemoteSocketAddress() != null
                 ? socket.getRemoteSocketAddress().toString()
                 : "unknown-peer";
+        // PIN failures are tracked per host; the source port differs on every connection
+        String peerHost = socket.getInetAddress() != null
+                ? socket.getInetAddress().getHostAddress()
+                : peerAddress;
+        DataOutputStream out = null;
         Path tempPartFile = null;
         boolean transferSucceeded = false;
 
         try {
-            socket.setSoTimeout(AppConfig.SOCKET_READ_TIMEOUT_MS);
+            socket.setSoTimeout(AppConfig.AUTH_TIMEOUT_MS);
+            socket.setKeepAlive(true);
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), AppConfig.CHUNK_SIZE));
-            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+            out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
 
             // 1. Access control handshake
             notifyListener(TransferStatus.AUTHENTICATING, 0, 0, "Validating peer " + peerAddress + "...");
             String providedPin = TransferProtocol.readAuthToken(in);
-            if (!accessControlService.authenticate(providedPin, peerAddress)) {
-                TransferProtocol.sendAuthResponse(out, false, "Invalid session PIN");
+            if (!accessControlService.authenticate(providedPin, peerHost)) {
+                TransferProtocol.sendAuthResponse(out, false, accessControlService.isLockedOut(peerHost)
+                        ? "Too many invalid PIN attempts, try again in a minute"
+                        : "Invalid session PIN");
                 notifyListener(TransferStatus.AUTH_FAILED, 0, 0,
                         "Blocked unauthorized connection from " + peerAddress);
                 return;
             }
             TransferProtocol.sendAuthResponse(out, true, "Authenticated");
+            socket.setSoTimeout(AppConfig.SOCKET_READ_TIMEOUT_MS);
 
             // 2. Read FileMetadata frame
             FileMetadata metadata = TransferProtocol.readMetadata(in);
@@ -87,15 +97,23 @@ public final class ClientHandler implements Runnable {
             LoggerUtil.info("Incoming authenticated transfer from " + peerAddress + ": "
                     + metadata.getFileName() + " (" + FileUtils.formatByteSize(totalBytes) + ")");
 
-            // 3. Prompt recipient for passphrase without timing out socket during user input
-            socket.setSoTimeout(0);
-            char[] passphrase = passphraseProvider.requestPassphrase(metadata, peerAddress);
-            socket.setSoTimeout(AppConfig.SOCKET_READ_TIMEOUT_MS);
+            Files.createDirectories(downloadDir);
+            long freeBytes = Files.getFileStore(downloadDir).getUsableSpace();
+            if (totalBytes > freeBytes) {
+                String msg = "Not enough disk space on the receiver (" + FileUtils.formatByteSize(totalBytes)
+                        + " needed, " + FileUtils.formatByteSize(freeBytes) + " free)";
+                LoggerUtil.warn(msg);
+                notifyListener(TransferStatus.FAILED, 0, totalBytes, msg);
+                reject(out, msg);
+                return;
+            }
 
+            // 3. Prompt recipient for passphrase
+            char[] passphrase = passphraseProvider.requestPassphrase(metadata, peerAddress);
             if (passphrase == null || passphrase.length == 0) {
                 LoggerUtil.warn("Receiver declined or cancelled transfer for " + metadata.getFileName());
-                TransferProtocol.sendTransferAck(out, false, "Receiver cancelled transfer");
                 notifyListener(TransferStatus.CANCELLED, 0, totalBytes, "Transfer declined by receiver");
+                reject(out, "Receiver declined the transfer");
                 return;
             }
 
@@ -110,7 +128,7 @@ public final class ClientHandler implements Runnable {
             }
 
             // 5. Stream-decrypt directly into temporary .part file
-            tempPartFile = FileUtils.createTempPartFile(downloadDir, metadata.getFileName());
+            tempPartFile = FileUtils.createTempPartFile(downloadDir);
             notifyListener(TransferStatus.TRANSFERRING, 0, totalBytes,
                     "Receiving & decrypting " + metadata.getFileName() + "...");
 
@@ -122,6 +140,7 @@ public final class ClientHandler implements Runnable {
                         metadata.getIv(),
                         totalBytes,
                         metadata.getEncryptedPayloadLength(),
+                        metadata.toAuthenticatedContext(),
                         (processed, total) -> notifyListener(
                                 TransferStatus.TRANSFERRING,
                                 processed,
@@ -133,8 +152,8 @@ public final class ClientHandler implements Runnable {
                 FileUtils.deleteQuietly(tempPartFile);
                 String msg = "Decryption failed (wrong passphrase or ciphertext tampered)";
                 LoggerUtil.securityAlert(msg + " for " + metadata.getFileName() + " from " + peerAddress);
-                safeSendAck(out, false, "AEADBadTagException: " + msg);
                 notifyListener(TransferStatus.DECRYPTION_FAILED, 0, totalBytes, msg);
+                reject(out, "AEADBadTagException: " + msg);
                 return;
             }
 
@@ -145,15 +164,19 @@ public final class ClientHandler implements Runnable {
                 FileUtils.deleteQuietly(tempPartFile);
                 String msg = "SHA-256 mismatch! File deleted due to integrity failure.";
                 LoggerUtil.securityAlert(msg + " Expected=" + metadata.getSha256Hash() + ", Actual=" + actualHash);
-                safeSendAck(out, false, msg);
                 notifyListener(TransferStatus.TAMPER_DETECTED, totalBytes, totalBytes, msg);
+                reject(out, msg);
                 return;
             }
 
             // 7. Promote verified file to final destination
             Path savedPath = FileUtils.promoteTempFile(tempPartFile, downloadDir, metadata.getFileName());
             transferSucceeded = true;
-            safeSendAck(out, true, "SHA-256 verified and saved");
+            try {
+                TransferProtocol.sendTransferAck(out, true, "SHA-256 verified and saved");
+            } catch (IOException ackEx) {
+                LoggerUtil.warn("File saved, but the sender disconnected before it could be told");
+            }
             LoggerUtil.info("Saved verified file to " + savedPath + " [SHA-256=" + actualHash + "]");
             notifyListener(TransferStatus.COMPLETED, totalBytes, totalBytes,
                     "Saved & SHA-256 verified: " + savedPath.getFileName());
@@ -162,14 +185,17 @@ public final class ClientHandler implements Runnable {
             FileUtils.deleteQuietly(tempPartFile);
             LoggerUtil.securityAlert("Cryptographic error receiving from " + peerAddress + ": " + secEx.getMessage());
             notifyListener(TransferStatus.TAMPER_DETECTED, 0, 0, "Security error: " + secEx.getMessage());
+            reject(out, "Receiver hit a cryptographic error");
         } catch (IOException ioEx) {
             FileUtils.deleteQuietly(tempPartFile);
             LoggerUtil.error("Network/IO error during transfer from " + peerAddress, ioEx);
-            notifyListener(TransferStatus.FAILED, 0, 0, "Transfer interrupted: " + ioEx.getMessage());
+            notifyListener(TransferStatus.FAILED, 0, 0, "Transfer interrupted: " + FileUtils.describe(ioEx));
+            reject(out, "Receiver could not complete the transfer");
         } catch (RuntimeException rtEx) {
             FileUtils.deleteQuietly(tempPartFile);
             LoggerUtil.error("Unexpected error handling peer " + peerAddress, rtEx);
             notifyListener(TransferStatus.FAILED, 0, 0, "Error: " + rtEx.getMessage());
+            reject(out, "Receiver could not process the transfer");
         } finally {
             if (!transferSucceeded) {
                 FileUtils.deleteQuietly(tempPartFile);
@@ -182,9 +208,25 @@ public final class ClientHandler implements Runnable {
         }
     }
 
-    private static void safeSendAck(DataOutputStream out, boolean success, String message) {
+    /**
+     * Tells the sender why the transfer failed. The sender may still be streaming, and closing a
+     * socket with unread input resets the connection and destroys the message in flight, so the
+     * remaining input is discarded until the sender hangs up or the time limit passes.
+     */
+    private void reject(DataOutputStream out, String message) {
+        if (out == null || socket.isClosed()) {
+            return;
+        }
         try {
-            TransferProtocol.sendTransferAck(out, success, message);
+            TransferProtocol.sendTransferAck(out, false, message);
+            socket.shutdownOutput();
+            socket.setSoTimeout(2_000);
+            long deadline = System.nanoTime() + AppConfig.REJECT_DRAIN_TIMEOUT_MS * 1_000_000L;
+            byte[] discard = new byte[AppConfig.CHUNK_SIZE];
+            InputStream in = socket.getInputStream();
+            while (in.read(discard) != -1 && System.nanoTime() < deadline) {
+                // Discard
+            }
         } catch (IOException ignored) {
             // Peer may have already disconnected
         }
